@@ -31,6 +31,7 @@ main(argc, argv)
 	char *argv[];
 {
 	register int i, j = 0, k = 0;
+	int status = 0;
 	FILE *mf;
 
 	if (argc != 3) {
@@ -47,8 +48,13 @@ main(argc, argv)
 	}
 
 	for (;;) {
-		if ((i = fscanf(mf, "%s %d", name, &blksz))== EOF)
-			exit(0);
+		if ((i = fscanf(mf, "%s %d", name, &blksz))== EOF) {
+			if (ferror(mf)) {
+				perror(argv[2]);
+				exit(1);
+			}
+			exit(status);
+		}
 		if (i != 2) {
 			fprintf(stderr, "Help! Scanf didn't read 2 things (%d)\n", i);
 			exit(1);
@@ -61,8 +67,10 @@ main(argc, argv)
 		if (strcmp(name, "*") == 0) {
 			mtio.mt_op = MTWEOF;
 			mtio.mt_count = 1;
-			if (ioctl(mt, MTIOCTOP, &mtio) < 0)
+			if (ioctl(mt, MTIOCTOP, &mtio) < 0) {
 				fprintf(stderr, "MTIOCTOP err: %d\n", errno);
+				status = 1;
+			}
 			k++;
 			continue;
 		}
@@ -85,19 +93,34 @@ main(argc, argv)
 
 		while ((cnt=read(fd, buf, recsz)) == recsz) {
 			j++;
-			if (write(mt, buf, cnt) < 0) {
+			if ((i = write(mt, buf, cnt)) < 0) {
 				perror(argv[1]);
 				exit(1);
 			}
+			if (i != cnt) {
+				fprintf(stderr, "%s: short write\n", argv[1]);
+				exit(1);
+			}
+		}
+		if (cnt<0) {		/* Don't mistake an error for EOF */
+			perror(name);
+			exit(1);
 		}
 		if (cnt>0) {
 			j++;
 			bzero(buf + cnt, recsz - cnt);
-			if (write(mt, buf, recsz) < 0) {
+			if ((i = write(mt, buf, recsz)) < 0) {
 				perror(argv[1]);
 				exit(1);
 			}
+			if (i != recsz) {
+				fprintf(stderr, "%s: short write\n", argv[1]);
+				exit(1);
+			}
 		}
-	close(fd);
+	if (close(fd) < 0) {
+		perror(name);
+		exit(1);
+	}
 	}
 }

@@ -75,6 +75,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <sys/wait.h>
 
 /* Commands sent in both directions */
 struct vtcmd {
@@ -139,48 +140,152 @@ int bootcode[]= {
 int havesentbootcode=1;		/* Don't send it unless user asks on cmd line */
 
 
+/* Read cnt octets from the given descriptor, coping with short reads
+ * and with interrupted system calls. Returns 1 on success, or 0 if the
+ * descriptor hit end of file or an error, in which case the reason is
+ * reported on stderr.
+ */
+int read_octets(int fd, void *buf, int cnt, char *what)
+{
+  char *ptr = buf;
+  int i;
+
+  while (cnt > 0) {
+    i = read(fd, ptr, cnt);
+    if (i == -1) {
+      if (errno == EINTR) continue;
+      fprintf(stderr, "\r\nError reading %s: %s\r\n", what, strerror(errno));
+      return(0);
+    }
+    if (i == 0) {
+      fprintf(stderr, "\r\nEnd of file on %s\r\n", what);
+      return(0);
+    }
+    ptr += i; cnt -= i;
+  }
+  return(1);
+}
+
+/* Write cnt octets to the given descriptor, coping with short writes
+ * and with interrupted system calls. Returns 1 on success, or 0 if the
+ * write failed, in which case the reason is reported on stderr.
+ */
+int write_octets(int fd, void *buf, int cnt, char *what)
+{
+  char *ptr = buf;
+  int i;
+
+  while (cnt > 0) {
+    i = write(fd, ptr, cnt);
+    if (i == -1) {
+      if (errno == EINTR) continue;
+      fprintf(stderr, "\r\nError writing %s: %s\r\n", what, strerror(errno));
+      return(0);
+    }
+    ptr += i; cnt -= i;
+  }
+  return(1);
+}
+
+/* Read one block from the record into inbuf, coping with short reads.
+ * A block which is short because the record ends is padded with zeroes,
+ * so that no data from the previous block is sent to the client.
+ * Returns the number of octets read, 0 at end of file, or -1 on error
+ * with errno set.
+ */
+int read_block(int fd)
+{
+  int cnt = 0, i;
+
+  while (cnt < BLKSIZE) {
+    i = read(fd, &inbuf[cnt], BLKSIZE - cnt);
+    if (i == -1) {
+      if (errno == EINTR) continue;
+      return(-1);
+    }
+    if (i == 0) break;
+    cnt += i;
+  }
+  if (cnt < BLKSIZE) memset(&inbuf[cnt], 0, BLKSIZE - cnt);
+  return(cnt);
+}
+
+/* Read octets from the port, echoing them, until the given octet
+ * arrives. Returns 1 on success, 0 if the port failed.
+ */
+int wait_for_octet(char want)
+{
+  char ch;
+
+  while (1) {
+    if (read_octets(portfd, &ch, 1, port) == 0) return(0);
+    putc(ch, stdout);
+    if (ch == want) return(1);
+  }
+}
+
+/* Send the bootstrap code to ODT and start it running.
+ * Returns 1 on success, 0 if the port failed.
+ */
+int send_bootcode()
+{
+  int i, loc;
+  char bootbuf[40];
+
+  for (i=0,loc=BOOTSTART;i<(sizeof(bootcode)/sizeof(int));i++,loc+=2) {
+    sprintf(bootbuf, "L %06o\r", loc);
+    if (write_octets(portfd, bootbuf, strlen(bootbuf), port) == 0) return(0);
+
+    /* wait for current value to print */
+    if (wait_for_octet('@') == 0) return(0);
+    sprintf(bootbuf, "D %06o\r", bootcode[i]);
+    if (write_octets(portfd, bootbuf, strlen(bootbuf), port) == 0) return(0);
+
+    /* and suck up any characters sent from ODT */
+    if (wait_for_octet('@') == 0) return(0);
+  }
+  sprintf(bootbuf, "L %06o\n", BOOTSTART);
+  if (write_octets(portfd, bootbuf, strlen(bootbuf), port) == 0) return(0);
+  if (wait_for_octet('@') == 0) return(0);
+  sprintf(bootbuf, "S\n");
+  if (write_octets(portfd, bootbuf, strlen(bootbuf), port) == 0) return(0);
+  if (wait_for_octet('S') == 0) return(0);
+  return(1);
+}
+
 /* Get a command from the client.
- * If a command is received, returns 1,
- * otherwise return 0.
+ * If a command is received, returns 1. If the command was garbled,
+ * returns 0 so that the client can resend it. If the serial port
+ * failed, returns -1.
  */
 int get_command(struct vtcmd *v)
 {
-  int i,loc;
+  int i;
   unsigned char sum0, sum1;
-  char ch,bootbuf[40];
 
   /* Get a valid command from the client */
-  read(portfd, &v->hdr1, 1);
+  if (read_octets(portfd, &v->hdr1, 1, port) == 0) return(-1);
 
   /* Send down the bootstrap code to ODT if we see an @ sign */
   if ((havesentbootcode==0) && (v->hdr1 == '@')) {
-    for (i=0,loc=BOOTSTART;i<(sizeof(bootcode)/sizeof(int));i++,loc+=2) {
-	sprintf(bootbuf, "L %06o\r", loc);
-	write(portfd, bootbuf, strlen(bootbuf));
-
-	/* wait for current value to print */
-	while (1) { read(portfd, &ch, 1); putc(ch, stdout); if (ch=='@') break; }
-	sprintf(bootbuf, "D %06o\r", bootcode[i]);
-	write(portfd, bootbuf, strlen(bootbuf));
-
-	/* and suck up any characters sent from ODT */
-	while (1) { read(portfd, &ch, 1); putc(ch, stdout); if (ch=='@') break; }
-    }
-    sprintf(bootbuf, "L %06o\n", BOOTSTART);
-    write(portfd, bootbuf, strlen(bootbuf));
-    while (1) { read(portfd, &ch, 1); putc(ch, stdout); if (ch=='@') break; }
-    sprintf(bootbuf, "S\n");
-    write(portfd, bootbuf, strlen(bootbuf));
-    while (1) { read(portfd, &ch, 1); putc(ch, stdout); if (ch=='S') break; }
+    if (send_bootcode() == 0) return(-1);
     havesentbootcode=1; return(0);
   }
 
-  if (v->hdr1 != VT_HDR1) { write(1,&v->hdr1, 1); return(0); }
-  read(portfd, &v->hdr2, 1);
-  if (v->hdr2 != VT_HDR2) { write(1,&v->hdr2, 1); return(0); }
+  if (v->hdr1 != VT_HDR1) {
+    if (write_octets(1,&v->hdr1, 1, "standard output") == 0) return(-1);
+    return(0);
+  }
+  if (read_octets(portfd, &v->hdr2, 1, port) == 0) return(-1);
+  if (v->hdr2 != VT_HDR2) {
+    if (write_octets(1,&v->hdr2, 1, "standard output") == 0) return(-1);
+    return(0);
+  }
 
-  read(portfd, &v->cmd, 1); read(portfd, &v->record, 1);
-  read(portfd, &v->blklo, 1); read(portfd, &v->blkhi, 1);
+  if (read_octets(portfd, &v->cmd, 1, port) == 0) return(-1);
+  if (read_octets(portfd, &v->record, 1, port) == 0) return(-1);
+  if (read_octets(portfd, &v->blklo, 1, port) == 0) return(-1);
+  if (read_octets(portfd, &v->blkhi, 1, port) == 0) return(-1);
 
   /* Calc. the cksum to date */
   sum0 = VT_HDR1 ^ v->cmd ^ v->blklo;
@@ -191,15 +296,16 @@ int get_command(struct vtcmd *v)
 
   /* Retrieve the block if a WRITE cmd */
   if (v->cmd == VTC_WRITE) {
+    if (read_octets(portfd, inbuf, BLKSIZE, port) == 0) return(-1);
     for (i = 0; i < BLKSIZE; i++) {
-      read(portfd, &inbuf[i], 1); sum0 ^= inbuf[i]; i++;
-      read(portfd, &inbuf[i], 1); sum1 ^= inbuf[i];
+      sum0 ^= inbuf[i]; i++;
+      sum1 ^= inbuf[i];
     }
   }
 
   /* Get the checksum */
-  read(portfd, &(v->sum0), 1);
-  read(portfd, &(v->sum1), 1);
+  if (read_octets(portfd, &(v->sum0), 1, port) == 0) return(-1);
+  if (read_octets(portfd, &(v->sum1), 1, port) == 0) return(-1);
 
   /* Try again on a bad checksum */
   if ((sum0 != v->sum0) || (sum1 != v->sum1))
@@ -209,16 +315,17 @@ int get_command(struct vtcmd *v)
 }
 
 
-/* Reply has been mostly initialised by do_command */
-void send_reply()
+/* Reply has been mostly initialised by do_command.
+ * Returns 1 if the reply was sent, 0 if the serial port failed.
+ */
+int send_reply()
 {
   int i;
 
   if ((vtcmd.cmd)==VTC_QUICK) {     /* Only send buffer on a quick read */
-    write(portfd, &vtreply.cmd, 1);
-    if (vtreply.cmd!=VTC_QUICK) return;	/* Must have been an error */
-    for (i=0; i< BLKSIZE; i++) write(portfd, &inbuf[i], 1);
-    return;
+    if (write_octets(portfd, &vtreply.cmd, 1, port) == 0) return(0);
+    if (vtreply.cmd!=VTC_QUICK) return(1);	/* Must have been an error */
+    return(write_octets(portfd, inbuf, BLKSIZE, port));
   }
 
   /* Calculate the checksum */
@@ -233,18 +340,18 @@ void send_reply()
     }
   }
   /* Transmit the reply */
-  write(portfd, &vtreply.hdr1, 1);
-  write(portfd, &vtreply.hdr2, 1);
-  write(portfd, &vtreply.cmd, 1);
-  write(portfd, &vtreply.record, 1);
-  write(portfd, &vtreply.blklo, 1);
-  write(portfd, &vtreply.blkhi, 1);
+  if (write_octets(portfd, &vtreply.hdr1, 1, port) == 0) return(0);
+  if (write_octets(portfd, &vtreply.hdr2, 1, port) == 0) return(0);
+  if (write_octets(portfd, &vtreply.cmd, 1, port) == 0) return(0);
+  if (write_octets(portfd, &vtreply.record, 1, port) == 0) return(0);
+  if (write_octets(portfd, &vtreply.blklo, 1, port) == 0) return(0);
+  if (write_octets(portfd, &vtreply.blkhi, 1, port) == 0) return(0);
 
   if (vtreply.cmd == VTC_READ) {
-    for (i = 0; i < BLKSIZE; i++) write(portfd, &inbuf[i], 1);
+    if (write_octets(portfd, inbuf, BLKSIZE, port) == 0) return(0);
   }
-  write(portfd, &vtreply.sum0, 1);
-  write(portfd, &vtreply.sum1, 1);
+  if (write_octets(portfd, &vtreply.sum0, 1, port) == 0) return(0);
+  return(write_octets(portfd, &vtreply.sum1, 1, port));
 }
 
 
@@ -287,24 +394,38 @@ void do_command()
     seterror(VTE_NOREC); return;
  
 afteropen:
-    if (record != lastrec) close(recfd);
+    if ((recfd != -1) && (close(recfd) == -1))
+      fprintf(stderr,"Cannot close record %d: %s\r\n",
+						lastrec, strerror(errno));
     recfd = i; lastrec = record;
   }
 
   switch (vtcmd.cmd) {
     case VTC_OPEN:  break;
-    case VTC_CLOSE: close(recfd); lastrec = -1; break;
+    case VTC_CLOSE: if (close(recfd) == -1) {
+		      fprintf(stderr,"Cannot close %s: %s\r\n",
+					recname[record], strerror(errno));
+		      recfd = -1; lastrec = -1;
+		      seterror(VTE_CLOSE); return;
+		    }
+		    recfd = -1; lastrec = -1; break;
 
     case VTC_QUICK: vtreply.cmd=0;	/* No errors yet */
     case VTC_ZEROREAD: 
     case VTC_READ:  
-		    i= lseek(recfd, offset, SEEK_SET);
-      		    if (i==-1)
-      		      { fprintf(stderr," EOF\r\n"); seterror(VTE_EOF); return; }
-   		    i = read(recfd, &inbuf, BLKSIZE);
+		    if (lseek(recfd, offset, SEEK_SET) == -1) {
+		      fprintf(stderr,"Cannot seek to block %d of %s: %s\r\n",
+				block, recname[record], strerror(errno));
+		      seterror(VTE_READ); return;
+		    }
+   		    i = read_block(recfd);
       		    if (i == 0)
       		      { fprintf(stderr," EOF\r\n"); seterror(VTE_EOF); return; }
-      		    if (i == -1) { seterror(VTE_READ); return; }
+      		    if (i == -1) {
+		      fprintf(stderr,"Cannot read block %d of %s: %s\r\n",
+				block, recname[record], strerror(errno));
+		      seterror(VTE_READ); return;
+		    }
 
 				/* Determine if the entire block is zero */
 		    if (vtcmd.cmd==VTC_ZEROREAD) {
@@ -318,13 +439,14 @@ afteropen:
 		    fputc('r',stderr);
       		    break;
 
-    case VTC_WRITE: i= lseek(recfd, offset, SEEK_SET);
-      		    if (i==-1)
-      		      { fprintf(stderr," seek error\r\n");
-			seterror(VTE_WRITE); return;
-		      }
-		    i = write(recfd, &inbuf, BLKSIZE);
-      		    if (i < 1) { seterror(VTE_WRITE); return; }
+    case VTC_WRITE: if (lseek(recfd, offset, SEEK_SET) == -1) {
+      		      fprintf(stderr,"Cannot seek to block %d of %s: %s\r\n",
+				block, recname[record], strerror(errno));
+		      seterror(VTE_WRITE); return;
+		    }
+		    if (write_octets(recfd, inbuf, BLKSIZE,
+						recname[record]) == 0)
+		      { seterror(VTE_WRITE); return; }
 		    if (offset && (offset % 102400) == 0)
 			fprintf(stderr,"\r\n%dK received\r\n", offset/1024);
 		    fputc('w',stderr);
@@ -344,8 +466,8 @@ afteropen:
 void read_config()
 {
   FILE *in;
-  char *c;
-  int i, cnt = 0, donesystem=0;
+  char *c, *dup;
+  int i, len, cnt = 0, donesystem=0;
 
   in = fopen(".vtrc", "r");
   if (in == NULL) {
@@ -353,36 +475,57 @@ void read_config()
     exit(1);
   }
   while (cnt != 256) {
-    if (feof(in)) break;
     c = fgets(inbuf, BLKSIZE - 2, in);
-    if (feof(in)) break;
 
     if (c == NULL) {
-      fprintf(stderr, "Error reading .vtrc config file: %s\n", strerror(errno));
-      exit(1);
+      if (ferror(in)) {
+	fprintf(stderr, "Error reading .vtrc config file: %s\n",
+							strerror(errno));
+	exit(1);
+      }
+      break;				/* End of the config file */
     }
     if (inbuf[0] == '#') continue;
 
-    inbuf[strlen(inbuf) - 1] = '\0';	/* Remove training newline */
+    len = strlen(inbuf);		/* Remove trailing newline */
+    if (len && (inbuf[len - 1] == '\n')) inbuf[--len] = '\0';
+    if (len == 0) continue;		/* Ignore empty lines */
 
     if (donesystem == 0) {
 	fprintf(stderr,"Running command %s\n\n",inbuf);
-	system(inbuf); donesystem=1; continue;
+	i = system(inbuf);
+	if (i == -1)
+	  fprintf(stderr, "Error running command %s: %s\n",
+						inbuf, strerror(errno));
+	else if (i != 0)
+	  fprintf(stderr, "Warning: command %s exited with status %d\n",
+						inbuf, WEXITSTATUS(i));
+	donesystem=1; continue;
     }
 
-    if (port == NULL) {
-      port = (char *) malloc(strlen(inbuf) + 2);
-      strcpy(port, inbuf); continue;
+    dup = (char *) malloc(len + 2);
+    if (dup == NULL) {
+      fprintf(stderr, "Out of memory reading .vtrc config file\n");
+      exit(1);
     }
+    strcpy(dup, inbuf);
 
-    recname[cnt] = (char *) malloc(strlen(inbuf) + 2);
-    strcpy(recname[cnt], inbuf); cnt++;
+    if (port == NULL) { port = dup; continue; }
+
+    recname[cnt] = dup; cnt++;
+  }
+  if (cnt == 256)
+    fprintf(stderr, "Warning: only the first 256 tape records are used\n");
+  if (port == NULL) {
+    fprintf(stderr, "No serial device named in the .vtrc config file\n");
+    exit(1);
   }
   fprintf(stderr,"Tape records are:\n");
   for (i=0; i<cnt; i++) fprintf(stderr,"  %2d %s\n", i, recname[i]);
   fprintf(stderr,"\n");
 
-  fclose(in);
+  if (fclose(in) == EOF)
+    fprintf(stderr, "Error closing .vtrc config file: %s\n", strerror(errno));
 }
 
 /* Use POSIX terminal commands to
@@ -425,7 +568,9 @@ void setraw(int fd, char *portname, int dosave)
  */
 void termexit(int how)
 {
-  tcsetattr(ttyfd, TCSANOW, &oldterm);
+  if (tcsetattr(ttyfd, TCSANOW, &oldterm) == -1)
+    fprintf(stderr, "Error restoring standard input attributes: %s\n",
+							strerror(errno));
   exit(how);
 }
 
@@ -452,34 +597,53 @@ void server_loop()
   int i;
   int esc_num=0;
   int in_tape_mode=0;		/* Are we in tape mode or console mode */
+  int watch_tty=1;		/* Is the console still readable? */
   fd_set fdset;
 
-  ch='\r'; write(portfd,&ch,1);	/* Send a \r to wake ODT up if it is there */
+  ch='\r';			/* Send a \r to wake ODT up if it is there */
+  if (write_octets(portfd,&ch,1,port) == 0) termexit(1);
   FD_ZERO(&fdset);
   while (1) {
-    FD_SET(ttyfd, &fdset);
+    if (watch_tty) FD_SET(ttyfd, &fdset); else FD_CLR(ttyfd, &fdset);
     FD_SET(portfd, &fdset);	/* Wait for chars in stdin or serial line */
 
     i=select(portfd+1, &fdset, NULL, NULL, NULL);
-    if (i<1) continue;
+    if (i == -1) {
+      if (errno == EINTR) continue;
+      fprintf(stderr,"\r\nError waiting for input: %s\r\n", strerror(errno));
+      termexit(1);
+    }
+    if (i == 0) continue;
 
 				/* Console input */
-    if (FD_ISSET(ttyfd, &fdset)) {
-	read(ttyfd,&ch,1);
+    if (watch_tty && FD_ISSET(ttyfd, &fdset)) {
+	if (read_octets(ttyfd,&ch,1,"standard input") == 0) {
+	  fprintf(stderr,"No more console input, "
+			 "serving the serial line only\r\n");
+	  watch_tty=0; continue;
+	}
 	if (!in_tape_mode) {
 	  if (ch=='') esc_num++;	/* Exit when two ESCs consecutively */
 	  else esc_num=0;
 	  if (esc_num==2) termexit(0);
-	  write(portfd,&ch,1);
+	  if (write_octets(portfd,&ch,1,port) == 0) termexit(1);
 	}
     }
 				/* Get a command from the client */
     if (FD_ISSET(portfd, &fdset)) {
-      if (get_command(&vtcmd)==0) { in_tape_mode=0; continue; }
+      i= get_command(&vtcmd);
+      if (i == -1) {		/* The serial line is unusable, give up */
+	fprintf(stderr,"Lost the connection on %s\r\n", port);
+	termexit(1);
+      }
+      if (i == 0) { in_tape_mode=0; continue; }
 
       in_tape_mode=1;
       do_command();		/* Do the command */
-      send_reply();		/* Send the reply */
+      if (send_reply()==0) {	/* Send the reply */
+	fprintf(stderr,"Lost the connection on %s\r\n", port);
+	termexit(1);
+      }
     }
   }
 }
