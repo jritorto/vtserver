@@ -68,6 +68,7 @@
  */
 
 #include <sys/types.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <fcntl.h>
 #include <termios.h>
@@ -139,6 +140,90 @@ int bootcode[]= {
 int havesentbootcode=1;		/* Don't send it unless user asks on cmd line */
 
 
+/* Print an error message, along with the reason for the last
+ * failed system call, and exit.
+ */
+void fatal(const char *fmt, ...)
+{
+  va_list ap;
+
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  fprintf(stderr, ": %s\n", strerror(errno));
+  exit(1);
+}
+
+/* Single octet and single block transfers on the serial line */
+void read_octet(void *ptr)
+{
+  read(portfd, ptr, 1);
+}
+
+void write_octet(const void *ptr)
+{
+  write(portfd, ptr, 1);
+}
+
+void read_block()
+{
+  int i;
+
+  for (i = 0; i < BLKSIZE; i++) read_octet(&inbuf[i]);
+}
+
+void write_block()
+{
+  int i;
+
+  for (i = 0; i < BLKSIZE; i++) write_octet(&inbuf[i]);
+}
+
+/* Set the two checksum halves to cover a command's header octets */
+void sum_header(struct vtcmd *v, unsigned char *sum0, unsigned char *sum1)
+{
+  *sum0 = VT_HDR1 ^ v->cmd ^ v->blklo;
+  *sum1 = VT_HDR2 ^ v->record ^ v->blkhi;
+}
+
+/* XOR the odd and even octets of the block into the checksum halves */
+void sum_block(unsigned char *sum0, unsigned char *sum1)
+{
+  int i;
+
+  for (i = 0; i < BLKSIZE; i += 2) {
+    *sum0 ^= inbuf[i]; *sum1 ^= inbuf[i + 1];
+  }
+}
+
+/* Send a formatted command down to ODT */
+void odt_send(const char *fmt, ...)
+{
+  char bootbuf[40];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(bootbuf, sizeof(bootbuf), fmt, ap);
+  va_end(ap);
+  write(portfd, bootbuf, strlen(bootbuf));
+}
+
+/* Echo the octets sent by ODT until the given octet arrives */
+void odt_wait_for(char want)
+{
+  char ch;
+
+  while (1) { read_octet(&ch); putc(ch, stdout); if (ch == want) break; }
+}
+
+/* Report every 100K of data transferred */
+void report_progress(int offset, const char *what)
+{
+  if (offset && (offset % 102400) == 0)
+    fprintf(stderr, "\r\n%dK %s\r\n", offset / 1024, what);
+}
+
+
 /* Get a command from the client.
  * If a command is received, returns 1,
  * otherwise return 0.
@@ -147,59 +232,42 @@ int get_command(struct vtcmd *v)
 {
   int i,loc;
   unsigned char sum0, sum1;
-  char ch,bootbuf[40];
 
   /* Get a valid command from the client */
-  read(portfd, &v->hdr1, 1);
+  read_octet(&v->hdr1);
 
   /* Send down the bootstrap code to ODT if we see an @ sign */
   if ((havesentbootcode==0) && (v->hdr1 == '@')) {
     for (i=0,loc=BOOTSTART;i<(sizeof(bootcode)/sizeof(int));i++,loc+=2) {
-	sprintf(bootbuf, "L %06o\r", loc);
-	write(portfd, bootbuf, strlen(bootbuf));
-
-	/* wait for current value to print */
-	while (1) { read(portfd, &ch, 1); putc(ch, stdout); if (ch=='@') break; }
-	sprintf(bootbuf, "D %06o\r", bootcode[i]);
-	write(portfd, bootbuf, strlen(bootbuf));
-
-	/* and suck up any characters sent from ODT */
-	while (1) { read(portfd, &ch, 1); putc(ch, stdout); if (ch=='@') break; }
+	odt_send("L %06o\r", loc);
+	odt_wait_for('@');		/* wait for current value to print */
+	odt_send("D %06o\r", bootcode[i]);
+	odt_wait_for('@');		/* and suck up ODT's own output */
     }
-    sprintf(bootbuf, "L %06o\n", BOOTSTART);
-    write(portfd, bootbuf, strlen(bootbuf));
-    while (1) { read(portfd, &ch, 1); putc(ch, stdout); if (ch=='@') break; }
-    sprintf(bootbuf, "S\n");
-    write(portfd, bootbuf, strlen(bootbuf));
-    while (1) { read(portfd, &ch, 1); putc(ch, stdout); if (ch=='S') break; }
+    odt_send("L %06o\n", BOOTSTART); odt_wait_for('@');
+    odt_send("S\n"); odt_wait_for('S');
     havesentbootcode=1; return(0);
   }
 
   if (v->hdr1 != VT_HDR1) { write(1,&v->hdr1, 1); return(0); }
-  read(portfd, &v->hdr2, 1);
+  read_octet(&v->hdr2);
   if (v->hdr2 != VT_HDR2) { write(1,&v->hdr2, 1); return(0); }
 
-  read(portfd, &v->cmd, 1); read(portfd, &v->record, 1);
-  read(portfd, &v->blklo, 1); read(portfd, &v->blkhi, 1);
+  read_octet(&v->cmd); read_octet(&v->record);
+  read_octet(&v->blklo); read_octet(&v->blkhi);
 
   /* Calc. the cksum to date */
-  sum0 = VT_HDR1 ^ v->cmd ^ v->blklo;
-  sum1 = VT_HDR2 ^ v->record ^ v->blkhi;
+  sum_header(v, &sum0, &sum1);
 
   /* All done if a quick read */
   if (v->cmd == VTC_QUICK) return(1);
 
   /* Retrieve the block if a WRITE cmd */
-  if (v->cmd == VTC_WRITE) {
-    for (i = 0; i < BLKSIZE; i++) {
-      read(portfd, &inbuf[i], 1); sum0 ^= inbuf[i]; i++;
-      read(portfd, &inbuf[i], 1); sum1 ^= inbuf[i];
-    }
-  }
+  if (v->cmd == VTC_WRITE) { read_block(); sum_block(&sum0, &sum1); }
 
   /* Get the checksum */
-  read(portfd, &(v->sum0), 1);
-  read(portfd, &(v->sum1), 1);
+  read_octet(&(v->sum0));
+  read_octet(&(v->sum1));
 
   /* Try again on a bad checksum */
   if ((sum0 != v->sum0) || (sum1 != v->sum1))
@@ -212,48 +280,52 @@ int get_command(struct vtcmd *v)
 /* Reply has been mostly initialised by do_command */
 void send_reply()
 {
-  int i;
-
   if ((vtcmd.cmd)==VTC_QUICK) {     /* Only send buffer on a quick read */
-    write(portfd, &vtreply.cmd, 1);
+    write_octet(&vtreply.cmd);
     if (vtreply.cmd!=VTC_QUICK) return;	/* Must have been an error */
-    for (i=0; i< BLKSIZE; i++) write(portfd, &inbuf[i], 1);
+    write_block();
     return;
   }
 
   /* Calculate the checksum */
-  vtreply.sum0 = VT_HDR1 ^ vtreply.cmd ^ vtreply.blklo;
-  vtreply.sum1 = VT_HDR2 ^ vtreply.record ^ vtreply.blkhi;
+  sum_header(&vtreply, &vtreply.sum0, &vtreply.sum1);
 
 			/* Data only on a read with no errors */
-  if (vtreply.cmd == VTC_READ) {
-    for (i = 0; i < BLKSIZE; i++) {
-      vtreply.sum0 ^= inbuf[i]; i++;
-      vtreply.sum1 ^= inbuf[i];
-    }
-  }
-  /* Transmit the reply */
-  write(portfd, &vtreply.hdr1, 1);
-  write(portfd, &vtreply.hdr2, 1);
-  write(portfd, &vtreply.cmd, 1);
-  write(portfd, &vtreply.record, 1);
-  write(portfd, &vtreply.blklo, 1);
-  write(portfd, &vtreply.blkhi, 1);
+  if (vtreply.cmd == VTC_READ) sum_block(&vtreply.sum0, &vtreply.sum1);
 
-  if (vtreply.cmd == VTC_READ) {
-    for (i = 0; i < BLKSIZE; i++) write(portfd, &inbuf[i], 1);
-  }
-  write(portfd, &vtreply.sum0, 1);
-  write(portfd, &vtreply.sum1, 1);
+  /* Transmit the reply */
+  write_octet(&vtreply.hdr1);
+  write_octet(&vtreply.hdr2);
+  write_octet(&vtreply.cmd);
+  write_octet(&vtreply.record);
+  write_octet(&vtreply.blklo);
+  write_octet(&vtreply.blkhi);
+
+  if (vtreply.cmd == VTC_READ) write_block();
+
+  write_octet(&vtreply.sum0);
+  write_octet(&vtreply.sum1);
 }
 
 
 #define seterror(x)	vtreply.cmd |= (x<<4);
 
+/* The modes tried, in order, when opening a tape record */
+struct openmode {
+  int flags;
+  mode_t mode;
+  char *desc;
+};
+struct openmode openmode[] = {
+  { O_RDWR,			0,	"read-write" },
+  { O_RDONLY,			0,	"read-only" },
+  { O_RDWR|O_CREAT|O_TRUNC,	0600,	"as a new file" }
+};
+
 /* Actually do the command sent to us */
 void do_command()
 {
-  int record, block, i, offset;
+  int record, block, i, m, offset;
 
   /* First, copy the command to the reply */
   memcpy(&vtreply, &vtcmd, sizeof(vtcmd));
@@ -268,26 +340,20 @@ void do_command()
 	seterror(VTE_NOREC); return;
     }
 
-    i = open(recname[record], O_RDWR);
-    if (i>=0) {
-       fprintf(stderr,"\nOpened %s read-write\r\n ", recname[record]);
-       goto afteropen;			/* yuk, a goto! */
+    for (i= -1, m=0; m < (sizeof(openmode)/sizeof(openmode[0])); m++) {
+      i = open(recname[record], openmode[m].flags, openmode[m].mode);
+      if (i>=0) {
+	 fprintf(stderr,"\nOpened %s %s\r\n ", recname[record],
+							openmode[m].desc);
+	 break;
+      }
     }
-    i = open(recname[record], O_RDONLY);
-    if (i>=0) {
-       fprintf(stderr,"\nOpened %s read-only\r\n ", recname[record]);
-       goto afteropen;			/* yuk, a goto! */
+    if (i<0) {
+	fprintf(stderr,"Cannot open %s: %s\r\n",recname[record],strerror(errno));
+	seterror(VTE_NOREC); return;
     }
-    i = open(recname[record], O_RDWR|O_CREAT|O_TRUNC, 0600);
-    if (i>=0) {
-       fprintf(stderr,"\nOpened %s as a new file\r\n ", recname[record]);
-       goto afteropen;			/* yuk, a goto! */
-    }
-    fprintf(stderr,"Cannot open %s: %s\r\n",recname[record], strerror(errno));
-    seterror(VTE_NOREC); return;
- 
-afteropen:
-    if (record != lastrec) close(recfd);
+
+    close(recfd);
     recfd = i; lastrec = record;
   }
 
@@ -313,8 +379,7 @@ afteropen:
 		      else vtreply.cmd=VTC_READ;
 		    }
 
-		    if (offset && (offset % 102400) == 0)
-			fprintf(stderr,"\r\n%dK sent\r\n", offset/1024);
+		    report_progress(offset, "sent");
 		    fputc('r',stderr);
       		    break;
 
@@ -325,8 +390,7 @@ afteropen:
 		      }
 		    i = write(recfd, &inbuf, BLKSIZE);
       		    if (i < 1) { seterror(VTE_WRITE); return; }
-		    if (offset && (offset % 102400) == 0)
-			fprintf(stderr,"\r\n%dK received\r\n", offset/1024);
+		    report_progress(offset, "received");
 		    fputc('w',stderr);
       	 	    break;
 
@@ -348,19 +412,13 @@ void read_config()
   int i, cnt = 0, donesystem=0;
 
   in = fopen(".vtrc", "r");
-  if (in == NULL) {
-    fprintf(stderr, "Error opening .vtrc config file: %s\n", strerror(errno));
-    exit(1);
-  }
+  if (in == NULL) fatal("Error opening .vtrc config file");
   while (cnt != 256) {
     if (feof(in)) break;
     c = fgets(inbuf, BLKSIZE - 2, in);
     if (feof(in)) break;
 
-    if (c == NULL) {
-      fprintf(stderr, "Error reading .vtrc config file: %s\n", strerror(errno));
-      exit(1);
-    }
+    if (c == NULL) fatal("Error reading .vtrc config file");
     if (inbuf[0] == '#') continue;
 
     inbuf[strlen(inbuf) - 1] = '\0';	/* Remove training newline */
@@ -393,11 +451,7 @@ void setraw(int fd, char *portname, int dosave)
   struct termios t;
 
   /* Get the device's terminal attributes */
-  if (tcgetattr(fd, &t) == -1) {
-    fprintf(stderr, "Error getting %s attributes: %s\n",
-						 portname, strerror(errno));
-    exit(1);
-  }
+  if (tcgetattr(fd, &t) == -1) fatal("Error getting %s attributes", portname);
   if (dosave) memcpy(&oldterm,&t,sizeof(t));	/* Save the old settings */
 
   /* Set raw - code stolen from 4.4BSD libc/termios.c */
@@ -413,11 +467,7 @@ void setraw(int fd, char *portname, int dosave)
   t.c_cc[VTIME] = 0;
 
   /* Set the device's terminal attributes */
-  if (tcsetattr(fd, TCSANOW, &t) == -1) {
-    fprintf(stderr, "Error setting %s attributes: %s\n",
-						portname, strerror(errno));
-    exit(1);
-  }
+  if (tcsetattr(fd, TCSANOW, &t) == -1) fatal("Error setting %s attributes", portname);
 }
 
 /* Reset the terminal settings and
@@ -438,10 +488,7 @@ void open_port()
 {
   fprintf(stderr,"Opening port %s .... ", port); fflush(stderr);
   portfd = open(port, O_RDWR);
-  if (portfd == -1) {
-    fprintf(stderr, "Error opening device %s: %s\n", port, strerror(errno));
-    exit(1);
-  }
+  if (portfd == -1) fatal("Error opening device %s", port);
   fprintf(stderr,"Port open\n");
   setraw(portfd,port,0);
 }
