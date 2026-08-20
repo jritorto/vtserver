@@ -139,6 +139,14 @@ int bootcode[]= {
 int havesentbootcode=1;		/* Don't send it unless user asks on cmd line */
 
 
+/* Read one octet from the serial port.
+ * Returns 1 on success, 0 on EOF or error.
+ */
+int readport(void *p)
+{
+  return (read(portfd, p, 1) == 1);
+}
+
 /* Get a command from the client.
  * If a command is received, returns 1,
  * otherwise return 0.
@@ -150,7 +158,7 @@ int get_command(struct vtcmd *v)
   char ch,bootbuf[40];
 
   /* Get a valid command from the client */
-  read(portfd, &v->hdr1, 1);
+  if (!readport(&v->hdr1)) return(0);
 
   /* Send down the bootstrap code to ODT if we see an @ sign */
   if ((havesentbootcode==0) && (v->hdr1 == '@')) {
@@ -159,28 +167,28 @@ int get_command(struct vtcmd *v)
 	write(portfd, bootbuf, strlen(bootbuf));
 
 	/* wait for current value to print */
-	while (1) { read(portfd, &ch, 1); putc(ch, stdout); if (ch=='@') break; }
+	while (1) { if (!readport(&ch)) return(0); putc(ch, stdout); if (ch=='@') break; }
 	sprintf(bootbuf, "D %06o\r", bootcode[i]);
 	write(portfd, bootbuf, strlen(bootbuf));
 
 	/* and suck up any characters sent from ODT */
-	while (1) { read(portfd, &ch, 1); putc(ch, stdout); if (ch=='@') break; }
+	while (1) { if (!readport(&ch)) return(0); putc(ch, stdout); if (ch=='@') break; }
     }
     sprintf(bootbuf, "L %06o\n", BOOTSTART);
     write(portfd, bootbuf, strlen(bootbuf));
-    while (1) { read(portfd, &ch, 1); putc(ch, stdout); if (ch=='@') break; }
+    while (1) { if (!readport(&ch)) return(0); putc(ch, stdout); if (ch=='@') break; }
     sprintf(bootbuf, "S\n");
     write(portfd, bootbuf, strlen(bootbuf));
-    while (1) { read(portfd, &ch, 1); putc(ch, stdout); if (ch=='S') break; }
+    while (1) { if (!readport(&ch)) return(0); putc(ch, stdout); if (ch=='S') break; }
     havesentbootcode=1; return(0);
   }
 
   if (v->hdr1 != VT_HDR1) { write(1,&v->hdr1, 1); return(0); }
-  read(portfd, &v->hdr2, 1);
+  if (!readport(&v->hdr2)) return(0);
   if (v->hdr2 != VT_HDR2) { write(1,&v->hdr2, 1); return(0); }
 
-  read(portfd, &v->cmd, 1); read(portfd, &v->record, 1);
-  read(portfd, &v->blklo, 1); read(portfd, &v->blkhi, 1);
+  if (!readport(&v->cmd) || !readport(&v->record)) return(0);
+  if (!readport(&v->blklo) || !readport(&v->blkhi)) return(0);
 
   /* Calc. the cksum to date */
   sum0 = VT_HDR1 ^ v->cmd ^ v->blklo;
@@ -192,14 +200,16 @@ int get_command(struct vtcmd *v)
   /* Retrieve the block if a WRITE cmd */
   if (v->cmd == VTC_WRITE) {
     for (i = 0; i < BLKSIZE; i++) {
-      read(portfd, &inbuf[i], 1); sum0 ^= inbuf[i]; i++;
-      read(portfd, &inbuf[i], 1); sum1 ^= inbuf[i];
+      if (!readport(&inbuf[i])) return(0);
+      sum0 ^= inbuf[i]; i++;
+      if (!readport(&inbuf[i])) return(0);
+      sum1 ^= inbuf[i];
     }
   }
 
   /* Get the checksum */
-  read(portfd, &(v->sum0), 1);
-  read(portfd, &(v->sum1), 1);
+  if (!readport(&(v->sum0))) return(0);
+  if (!readport(&(v->sum1))) return(0);
 
   /* Try again on a bad checksum */
   if ((sum0 != v->sum0) || (sum1 != v->sum1))
@@ -363,7 +373,9 @@ void read_config()
     }
     if (inbuf[0] == '#') continue;
 
-    inbuf[strlen(inbuf) - 1] = '\0';	/* Remove training newline */
+    i = strlen(inbuf);			/* Remove trailing newline */
+    if (i > 0 && inbuf[i - 1] == '\n') inbuf[i - 1] = '\0';
+    if (inbuf[0] == '\0') continue;	/* Skip empty lines */
 
     if (donesystem == 0) {
 	fprintf(stderr,"Running command %s\n\n",inbuf);
