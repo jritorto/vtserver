@@ -1,0 +1,5 @@
+test_vtserver
+test_vtserver-cov
+*.gcno
+*.gcda
+*.gcov
